@@ -1,0 +1,159 @@
+name: Unpack Stock boot.img
+
+on:
+  workflow_dispatch:
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cpio lz4 zstd xz-utils python3-pip file
+
+      - name: Download boot.img from release
+        run: |
+          curl -fL -o boot.img "https://github.com/Hexa03/ofox_compilation/releases/download/v0-stock/boot.img"
+          ls -lh boot.img
+          file boot.img
+
+      - name: Parse header, kernel and ramdisk
+        run: |
+          python3 - << 'EOF' | tee boot_report.txt
+          import os, struct, subprocess, gzip, lzma, zlib
+
+          out = "unpacked"
+          os.makedirs(out, exist_ok=True)
+          with open("boot.img", "rb") as f:
+              data = f.read()
+
+          print(f"=== FILE SIZE: {len(data)} bytes ({len(data)/1024/1024:.2f} MB) ===")
+          print(f"Magic: {data[:8]!r}")
+          hver = struct.unpack_from("<I", data, 40)[0]
+          print(f"header_version: {hver}")
+
+          def align(n, p):
+              return ((n + p - 1) // p) * p
+
+          if hver in (0, 1, 2):
+              (ks, ka, rs, ra, ss, sa, ta, ps, _, ov) = struct.unpack_from("<10I", data, 8)
+              name = data[48:64].rstrip(b"\x00").decode(errors="replace")
+              cmd = data[64:576].rstrip(b"\x00").decode(errors="replace")
+              ecmd = data[608:1632].rstrip(b"\x00").decode(errors="replace")
+              v = ov >> 11
+              p = ov & 0x7ff
+              print(f"page_size: {ps}")
+              print(f"os_version: {(v>>14)&0x7f}.{(v>>7)&0x7f}.{v&0x7f}")
+              print(f"os_patch_level: {2000+(p>>4)}-{p&0xf:02d}")
+              print(f"kernel_size: {ks} (0x{ks:x}), kernel_addr: 0x{ka:x}")
+              print(f"ramdisk_size: {rs} (0x{rs:x}), ramdisk_addr: 0x{ra:x}")
+              print(f"second_size: {ss}, second_addr: 0x{sa:x}")
+              print(f"tags_addr: 0x{ta:x}")
+              print(f"name: {name!r}")
+              print(f"cmdline: {cmd!r}")
+              if ecmd:
+                  print(f"extra_cmdline: {ecmd!r}")
+
+              off = ps
+              kernel = data[off:off+ks]; off += align(ks, ps)
+              ramdisk = data[off:off+rs]; off += align(rs, ps)
+              if ss:
+                  off += align(ss, ps)
+              if hver >= 1:
+                  rdtb_s, rdtb_o, hs = struct.unpack_from("<IQI", data, 1632)
+                  print(f"recovery_dtbo_size: {rdtb_s}, offset: 0x{rdtb_o:x}, header_size: {hs}")
+                  if rdtb_s:
+                      off += align(rdtb_s, ps)
+              if hver >= 2:
+                  dtb_s, dtb_a = struct.unpack_from("<IQ", data, 1648)
+                  print(f"dtb_size: {dtb_s} (0x{dtb_s:x}), dtb_addr: 0x{dtb_a:x}")
+                  if dtb_s:
+                      open(f"{out}/dtb", "wb").write(data[off:off+dtb_s])
+          else:
+              ks, rs, ov, hs = struct.unpack_from("<4I", data, 8)
+              cmd = data[44:1580].rstrip(b"\x00").decode(errors="replace")
+              print(f"v3/v4 kernel_size: {ks}, ramdisk_size: {rs}, header_size: {hs}")
+              print(f"cmdline: {cmd!r}")
+              ps = 4096
+              kernel = data[ps:ps+ks]
+              ramdisk = data[ps+align(ks, ps):ps+align(ks, ps)+rs]
+
+          open(f"{out}/kernel", "wb").write(kernel)
+          open(f"{out}/ramdisk", "wb").write(ramdisk)
+
+          print("\n=== AVB ===")
+          print("AVB0 offset:", hex(data.rfind(b"AVB0")) if b"AVB0" in data else "none")
+          print("AVBf offset:", hex(data.rfind(b"AVBf")) if b"AVBf" in data else "none")
+
+          print("\n=== KERNEL ===")
+          print("First 16 bytes:", kernel[:16].hex())
+          kraw = kernel
+          if kernel[:2] == b"\x1f\x8b":
+              print("Format: gzip")
+              d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+              kraw = d.decompress(kernel)
+              print(f"Decompressed size: {len(kraw)}, trailing bytes (appended dtb?): {len(d.unused_data)}")
+          idx = kraw.find(b"Linux version ")
+          if idx != -1:
+              print("Version:", kraw[idx:idx+220].split(b"\x00")[0].decode(errors="replace"))
+
+          print("\n=== RAMDISK ===")
+          print("First 16 bytes:", ramdisk[:16].hex())
+          rd_raw = None
+          if ramdisk[:2] == b"\x1f\x8b":
+              print("Format: gzip"); rd_raw = gzip.decompress(ramdisk)
+          elif ramdisk[:4] == b"\x02\x21\x4c\x18":
+              print("Format: lz4_legacy")
+              rd_raw = subprocess.run(["lz4", "-d", "-c", f"{out}/ramdisk"], capture_output=True).stdout
+          elif ramdisk[:4] == b"\x28\xb5\x2f\xfd":
+              print("Format: zstd")
+              rd_raw = subprocess.run(["zstd", "-d", "-c", f"{out}/ramdisk"], capture_output=True).stdout
+          elif ramdisk[:6] == b"\xfd7zXZ\x00":
+              print("Format: xz"); rd_raw = lzma.decompress(ramdisk)
+          elif ramdisk[:6] == b"070701":
+              print("Format: cpio"); rd_raw = ramdisk
+
+          if rd_raw:
+              open(f"{out}/ramdisk.cpio", "wb").write(rd_raw)
+              rdir = f"{out}/ramdisk_root"
+              os.makedirs(rdir, exist_ok=True)
+              subprocess.run(["cpio", "-idmu", "--no-absolute-filenames"], stdin=open(f"{out}/ramdisk.cpio", "rb"), cwd=rdir, capture_output=True)
+              files = []
+              for root, _, fns in os.walk(rdir):
+                  for fn in fns:
+                      files.append(os.path.relpath(os.path.join(root, fn), rdir))
+              print(f"Total files: {len(files)}")
+              for fn in sorted(files):
+                  print("  " + fn)
+
+              for fn in sorted(files):
+                  low = fn.lower()
+                  if any(k in low for k in ["fstab", "prop.default", "default.prop", "init.recovery", "twrp.flags"]):
+                      p = os.path.join(rdir, fn)
+                      if os.path.getsize(p) < 32768:
+                          print(f"\n--- FILE: {fn} ---")
+                          print(open(p, "r", errors="replace").read().strip())
+          EOF
+
+      - name: Run twrpdtgen (best effort)
+        continue-on-error: true
+        run: |
+          pip3 install --quiet twrpdtgen
+          python3 -m twrpdtgen boot.img -o dtgen_out || true
+          ls -la dtgen_out || true
+
+      - name: Publish summary
+        run: |
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          head -c 900000 boot_report.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report and dtgen artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-analysis
+          path: |
+            boot_report.txt
+            dtgen_out/**
