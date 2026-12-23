@@ -10,7 +10,6 @@ jobs:
     steps:
       - name: Maximize free disk space
         run: |
-          df -h
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
@@ -23,7 +22,6 @@ jobs:
           sudo mkswap /swapfile
           sudo swapon /swapfile
           df -h
-          free -h
 
       - name: Install build dependencies
         run: |
@@ -77,7 +75,6 @@ jobs:
               dtb_s, _ = struct.unpack_from("<IQ", data, 1648)
               if dtb_s: dtb = data[off:off+dtb_s]
 
-          # Remove old prebuilt kernels/dtbs to avoid mismatch
           for fn in os.listdir(out):
               if fn in ("kernel", "Image.gz", "Image.gz-dtb", "dtb", "dtb.img"):
                   os.remove(os.path.join(out, fn))
@@ -87,16 +84,14 @@ jobs:
           print(f"Extracted kernel ({len(kernel)} bytes) and dtb.img ({len(dtb)} bytes)")
           EOF
 
-          ls -lh device/redmi/rosemary/
-          ls -lh device/redmi/rosemary/prebuilt/
-          cat device/redmi/rosemary/BoardConfig.mk
-          echo "=== AndroidProducts.mk ==="
-          cat device/redmi/rosemary/AndroidProducts.mk || true
-
       - name: Patch device tree for stock boot v2 + fox_16.0
         run: |
           cd "$HOME/ofox/device/redmi/rosemary"
-          # Append authoritative overrides from boot_report.txt
+
+          # Fix missing gsi_keys.mk (and any other removed AOSP 12 mk includes)
+          sed -i 's/call inherit-product,.*gsi_keys\.mk/call inherit-product-if-exists, build\/make\/target\/product\/gsi_keys.mk/g' twrp_rosemary.mk
+          sed -i 's/call inherit-product, build\/make\/target\/product\/base\.mk/call inherit-product-if-exists, build\/make\/target\/product\/base.mk/g' twrp_rosemary.mk
+
           cat << 'EOF' >> BoardConfig.mk
 
           # --- Overrides from stock boot.img analysis (rosemary / AxionOS 2.9) ---
@@ -116,10 +111,8 @@ jobs:
           TW_EXCLUDE_APEX := true
           EOF
 
-          # Keep build safe on modern Soong/AOSP 16 trees
-          if [ -f Android.mk ]; then
-            sed -i 's/TARGET_DEVICE,rosemary/TARGET_DEVICE,rosemary/g' Android.mk || true
-          fi
+          echo "=== Patched twrp_rosemary.mk ==="
+          cat twrp_rosemary.mk
 
       - name: Build OrangeFox bootimage
         run: |
@@ -135,9 +128,13 @@ jobs:
           export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1
           export LC_ALL="C"
 
-          source build/envsetup.sh
-          lunch twrp_rosemary-bp2a-eng || lunch twrp_rosemary-eng
-          mka adbd bootimage 2>&1 | tee "$HOME/build.log"
+          {
+            source build/envsetup.sh
+            echo "=== Available release configs ==="
+            ls -la build/release/build_config/ 2>/dev/null || true
+            lunch twrp_rosemary-bp2a-eng || lunch twrp_rosemary-ap4a-eng || lunch twrp_rosemary-trunk_staging-eng
+            mka adbd bootimage
+          } 2>&1 | tee "$HOME/build.log"
 
       - name: Collect outputs
         if: always()
