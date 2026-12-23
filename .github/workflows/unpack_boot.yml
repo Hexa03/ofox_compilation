@@ -1,159 +1,159 @@
-name: Unpack Stock boot.img
+name: Build OrangeFox R12.0 (rosemary)
 
 on:
   workflow_dispatch:
 
 jobs:
-  unpack:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
     steps:
-      - name: Install tools
+      - name: Maximize free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          df -h
+
+      - name: Install build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cpio lz4 zstd xz-utils python3-pip file
+          sudo apt-get install -y -qq \
+            git-core gnupg flex bison build-essential zip curl zlib1g-dev \
+            gcc-multilib g++-multilib libc6-dev-i386 libncurses5 lib32ncurses5-dev \
+            x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils \
+            xsltproc unzip fontconfig python3 python3-pip cpio bc rsync lz4 zstd xz-utils \
+            git-lfs libssl-dev libelf-dev
+          git config --global user.name "Hexa03"
+          git config --global user.email "hexa03@users.noreply.github.com"
+          git config --global color.ui false
+          sudo curl -sL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod a+x /usr/local/bin/repo
 
-      - name: Download boot.img from release
+      - name: Sync OrangeFox fox_16.0 manifest
         run: |
-          curl -fL -o boot.img "https://github.com/Hexa03/ofox_compilation/releases/download/v0-stock/boot.img"
-          ls -lh boot.img
-          file boot.img
+          mkdir -p "$HOME/ofox"
+          cd "$HOME/ofox"
+          repo init -u https://gitlab.com/OrangeFox/Manifest.git -b fox_16.0 --depth=1 --no-clone-bundle
+          repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags --optimized-fetch
+          df -h
 
-      - name: Parse header, kernel and ramdisk
+      - name: Clone base device tree and extract kernel/dtb from v0-stock
         run: |
-          python3 - << 'EOF' | tee boot_report.txt
-          import os, struct, subprocess, gzip, lzma, zlib
+          cd "$HOME/ofox"
+          rm -rf device/redmi/rosemary
+          git clone --depth=1 https://github.com/RedmiNote10S/recovery_device_redmi_rosemary.git device/redmi/rosemary
 
-          out = "unpacked"
+          mkdir -p /tmp/stock_boot
+          curl -fL -o /tmp/stock_boot/boot.img \
+            "https://github.com/Hexa03/ofox_compilation/releases/download/v0-stock/boot.img"
+
+          python3 - << 'EOF'
+          import os, struct
+          out = os.path.expanduser("~/ofox/device/redmi/rosemary/prebuilt")
           os.makedirs(out, exist_ok=True)
-          with open("boot.img", "rb") as f:
-              data = f.read()
+          data = open("/tmp/stock_boot/boot.img", "rb").read()
+          def align(n, p): return ((n + p - 1) // p) * p
+          (ks, ka, rs, ra, ss, sa, ta, ps, hver, ov) = struct.unpack_from("<10I", data, 8)
+          off = ps
+          kernel = data[off:off+ks]; off += align(ks, ps)
+          off += align(rs, ps)
+          if ss: off += align(ss, ps)
+          if hver >= 1:
+              rdtb_s, _, _ = struct.unpack_from("<IQI", data, 1632)
+              if rdtb_s: off += align(rdtb_s, ps)
+          dtb = b""
+          if hver >= 2:
+              dtb_s, _ = struct.unpack_from("<IQ", data, 1648)
+              if dtb_s: dtb = data[off:off+dtb_s]
 
-          print(f"=== FILE SIZE: {len(data)} bytes ({len(data)/1024/1024:.2f} MB) ===")
-          print(f"Magic: {data[:8]!r}")
-          hver = struct.unpack_from("<I", data, 40)[0]
-          print(f"header_version: {hver}")
+          for fn in os.listdir(out):
+              if fn in ("kernel", "Image.gz", "Image.gz-dtb", "dtb", "dtb.img"):
+                  os.remove(os.path.join(out, fn))
 
-          def align(n, p):
-              return ((n + p - 1) // p) * p
-
-          if hver in (0, 1, 2):
-              (ks, ka, rs, ra, ss, sa, ta, ps, _, ov) = struct.unpack_from("<10I", data, 8)
-              name = data[48:64].rstrip(b"\x00").decode(errors="replace")
-              cmd = data[64:576].rstrip(b"\x00").decode(errors="replace")
-              ecmd = data[608:1632].rstrip(b"\x00").decode(errors="replace")
-              v = ov >> 11
-              p = ov & 0x7ff
-              print(f"page_size: {ps}")
-              print(f"os_version: {(v>>14)&0x7f}.{(v>>7)&0x7f}.{v&0x7f}")
-              print(f"os_patch_level: {2000+(p>>4)}-{p&0xf:02d}")
-              print(f"kernel_size: {ks} (0x{ks:x}), kernel_addr: 0x{ka:x}")
-              print(f"ramdisk_size: {rs} (0x{rs:x}), ramdisk_addr: 0x{ra:x}")
-              print(f"second_size: {ss}, second_addr: 0x{sa:x}")
-              print(f"tags_addr: 0x{ta:x}")
-              print(f"name: {name!r}")
-              print(f"cmdline: {cmd!r}")
-              if ecmd:
-                  print(f"extra_cmdline: {ecmd!r}")
-
-              off = ps
-              kernel = data[off:off+ks]; off += align(ks, ps)
-              ramdisk = data[off:off+rs]; off += align(rs, ps)
-              if ss:
-                  off += align(ss, ps)
-              if hver >= 1:
-                  rdtb_s, rdtb_o, hs = struct.unpack_from("<IQI", data, 1632)
-                  print(f"recovery_dtbo_size: {rdtb_s}, offset: 0x{rdtb_o:x}, header_size: {hs}")
-                  if rdtb_s:
-                      off += align(rdtb_s, ps)
-              if hver >= 2:
-                  dtb_s, dtb_a = struct.unpack_from("<IQ", data, 1648)
-                  print(f"dtb_size: {dtb_s} (0x{dtb_s:x}), dtb_addr: 0x{dtb_a:x}")
-                  if dtb_s:
-                      open(f"{out}/dtb", "wb").write(data[off:off+dtb_s])
-          else:
-              ks, rs, ov, hs = struct.unpack_from("<4I", data, 8)
-              cmd = data[44:1580].rstrip(b"\x00").decode(errors="replace")
-              print(f"v3/v4 kernel_size: {ks}, ramdisk_size: {rs}, header_size: {hs}")
-              print(f"cmdline: {cmd!r}")
-              ps = 4096
-              kernel = data[ps:ps+ks]
-              ramdisk = data[ps+align(ks, ps):ps+align(ks, ps)+rs]
-
-          open(f"{out}/kernel", "wb").write(kernel)
-          open(f"{out}/ramdisk", "wb").write(ramdisk)
-
-          print("\n=== AVB ===")
-          print("AVB0 offset:", hex(data.rfind(b"AVB0")) if b"AVB0" in data else "none")
-          print("AVBf offset:", hex(data.rfind(b"AVBf")) if b"AVBf" in data else "none")
-
-          print("\n=== KERNEL ===")
-          print("First 16 bytes:", kernel[:16].hex())
-          kraw = kernel
-          if kernel[:2] == b"\x1f\x8b":
-              print("Format: gzip")
-              d = zlib.decompressobj(16 + zlib.MAX_WBITS)
-              kraw = d.decompress(kernel)
-              print(f"Decompressed size: {len(kraw)}, trailing bytes (appended dtb?): {len(d.unused_data)}")
-          idx = kraw.find(b"Linux version ")
-          if idx != -1:
-              print("Version:", kraw[idx:idx+220].split(b"\x00")[0].decode(errors="replace"))
-
-          print("\n=== RAMDISK ===")
-          print("First 16 bytes:", ramdisk[:16].hex())
-          rd_raw = None
-          if ramdisk[:2] == b"\x1f\x8b":
-              print("Format: gzip"); rd_raw = gzip.decompress(ramdisk)
-          elif ramdisk[:4] == b"\x02\x21\x4c\x18":
-              print("Format: lz4_legacy")
-              rd_raw = subprocess.run(["lz4", "-d", "-c", f"{out}/ramdisk"], capture_output=True).stdout
-          elif ramdisk[:4] == b"\x28\xb5\x2f\xfd":
-              print("Format: zstd")
-              rd_raw = subprocess.run(["zstd", "-d", "-c", f"{out}/ramdisk"], capture_output=True).stdout
-          elif ramdisk[:6] == b"\xfd7zXZ\x00":
-              print("Format: xz"); rd_raw = lzma.decompress(ramdisk)
-          elif ramdisk[:6] == b"070701":
-              print("Format: cpio"); rd_raw = ramdisk
-
-          if rd_raw:
-              open(f"{out}/ramdisk.cpio", "wb").write(rd_raw)
-              rdir = f"{out}/ramdisk_root"
-              os.makedirs(rdir, exist_ok=True)
-              subprocess.run(["cpio", "-idmu", "--no-absolute-filenames"], stdin=open(f"{out}/ramdisk.cpio", "rb"), cwd=rdir, capture_output=True)
-              files = []
-              for root, _, fns in os.walk(rdir):
-                  for fn in fns:
-                      files.append(os.path.relpath(os.path.join(root, fn), rdir))
-              print(f"Total files: {len(files)}")
-              for fn in sorted(files):
-                  print("  " + fn)
-
-              for fn in sorted(files):
-                  low = fn.lower()
-                  if any(k in low for k in ["fstab", "prop.default", "default.prop", "init.recovery", "twrp.flags"]):
-                      p = os.path.join(rdir, fn)
-                      if os.path.getsize(p) < 32768:
-                          print(f"\n--- FILE: {fn} ---")
-                          print(open(p, "r", errors="replace").read().strip())
+          open(os.path.join(out, "kernel"), "wb").write(kernel)
+          open(os.path.join(out, "dtb.img"), "wb").write(dtb)
+          print(f"Extracted kernel ({len(kernel)} bytes) and dtb.img ({len(dtb)} bytes)")
           EOF
 
-      - name: Run twrpdtgen (best effort)
-        continue-on-error: true
+      - name: Patch device tree for stock boot v2 + fox_16.0
         run: |
-          pip3 install --quiet twrpdtgen
-          python3 -m twrpdtgen boot.img -o dtgen_out || true
-          ls -la dtgen_out || true
+          cd "$HOME/ofox/device/redmi/rosemary"
 
-      - name: Publish summary
+          # Fix missing gsi_keys.mk (and any other removed AOSP 12 mk includes)
+          sed -i 's/call inherit-product,.*gsi_keys\.mk/call inherit-product-if-exists, build\/make\/target\/product\/gsi_keys.mk/g' twrp_rosemary.mk
+          sed -i 's/call inherit-product, build\/make\/target\/product\/base\.mk/call inherit-product-if-exists, build\/make\/target\/product\/base.mk/g' twrp_rosemary.mk
+
+          cat << 'EOF' >> BoardConfig.mk
+
+          # --- Overrides from stock boot.img analysis (rosemary / AxionOS 2.9) ---
+          BOARD_BOOTIMG_HEADER_VERSION := 2
+          BOARD_KERNEL_BASE := 0x40078000
+          BOARD_KERNEL_PAGESIZE := 2048
+          BOARD_KERNEL_OFFSET := 0x00008000
+          BOARD_RAMDISK_OFFSET := 0x07c08000
+          BOARD_KERNEL_TAGS_OFFSET := 0x0bc08000
+          BOARD_DTB_OFFSET := 0x0bc08000
+          BOARD_KERNEL_CMDLINE := bootopt=64S3,32N2,64N2 buildvariant=user
+          TARGET_PREBUILT_KERNEL := device/redmi/rosemary/prebuilt/kernel
+          BOARD_PREBUILT_DTBIMAGE_DIR := device/redmi/rosemary/prebuilt
+          BOARD_INCLUDE_DTB_IN_BOOTIMG := true
+          BOARD_BOOTIMAGE_PARTITION_SIZE := 67108864
+          BOARD_MKBOOTIMG_ARGS := --header_version 2 --pagesize 2048 --kernel_offset 0x00008000 --ramdisk_offset 0x07c08000 --tags_offset 0x0bc08000 --dtb_offset 0x0bc08000
+          TW_EXCLUDE_APEX := true
+          EOF
+
+          echo "=== Patched twrp_rosemary.mk ==="
+          cat twrp_rosemary.mk
+
+      - name: Build OrangeFox bootimage
         run: |
-          echo '```text' >> "$GITHUB_STEP_SUMMARY"
-          head -c 900000 boot_report.txt >> "$GITHUB_STEP_SUMMARY"
-          echo '' >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          set -o pipefail
+          cd "$HOME/ofox"
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export FOX_BUILD_DEVICE=rosemary
+          export OF_MAINTAINER=Hexa03
+          export FOX_BUILD_TYPE=Unofficial
+          export OF_AB_DEVICE=1
+          export FOX_VIRTUAL_AB_DEVICE=1
+          export OF_USE_SPECIFIC_MAGISK_ZIP=""
+          export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1
+          export LC_ALL="C"
 
-      - name: Upload report and dtgen artifacts
+          {
+            source build/envsetup.sh
+            echo "=== Available release configs ==="
+            ls -la build/release/build_config/ 2>/dev/null || true
+            lunch twrp_rosemary-bp2a-eng || lunch twrp_rosemary-ap4a-eng || lunch twrp_rosemary-trunk_staging-eng
+            mka adbd bootimage
+          } 2>&1 | tee "$HOME/build.log"
+
+      - name: Collect outputs
+        if: always()
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out_artifacts"
+          cp -f "$HOME/build.log" "$GITHUB_WORKSPACE/out_artifacts/" || true
+          OUT_DIR="$HOME/ofox/out/target/product/rosemary"
+          if [ -d "$OUT_DIR" ]; then
+            ls -lh "$OUT_DIR" | tee "$GITHUB_WORKSPACE/out_artifacts/out_ls.txt"
+            cp -f "$OUT_DIR"/OrangeFox-*.img "$GITHUB_WORKSPACE/out_artifacts/" 2>/dev/null || true
+            cp -f "$OUT_DIR"/OrangeFox-*.zip "$GITHUB_WORKSPACE/out_artifacts/" 2>/dev/null || true
+            cp -f "$OUT_DIR"/boot.img "$GITHUB_WORKSPACE/out_artifacts/" 2>/dev/null || true
+            cp -f "$OUT_DIR"/recovery.img "$GITHUB_WORKSPACE/out_artifacts/" 2>/dev/null || true
+          fi
+          ls -lh "$GITHUB_WORKSPACE/out_artifacts"
+
+      - name: Upload build artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: boot-analysis
-          path: |
-            boot_report.txt
-            dtgen_out/**
+          name: ofox-rosemary-build
+          path: out_artifacts/**
