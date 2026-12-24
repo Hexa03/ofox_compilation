@@ -89,6 +89,9 @@ jobs:
       - name: Patch BoardConfig for stock boot.img v2
         run: |
           cd "$HOME/ofox/device/redmi/rosemary"
+          # Remove outdated R11.1 vendorsetup.sh (sets obsolete FOX_VERSION & downloads old Magisk)
+          rm -f vendorsetup.sh
+
           cat << 'EOF' >> BoardConfig.mk
 
           # --- Overrides from stock boot.img analysis (rosemary) ---
@@ -114,9 +117,16 @@ jobs:
           export FOX_BUILD_DEVICE=rosemary
           export OF_MAINTAINER=Hexa03
           export FOX_BUILD_TYPE=Unofficial
-          export OF_AB_DEVICE=1
+          export FOX_MAINTAINER_PATCH_VERSION=1
+          export FOX_AB_DEVICE=1
           export FOX_VIRTUAL_AB_DEVICE=1
           export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1
+          export OF_SCREEN_H=2400
+          export OF_STATUS_H=100
+          export OF_STATUS_INDENT_LEFT=48
+          export OF_STATUS_INDENT_RIGHT=48
+          export OF_ALLOW_DISABLE_NAVBAR=0
+          export OF_USE_GREEN_LED=0
           export LC_ALL="C"
 
           set +e
