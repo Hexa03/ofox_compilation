@@ -109,7 +109,6 @@ jobs:
 
       - name: Build OrangeFox bootimage
         run: |
-          set -o pipefail
           cd "$HOME/ofox"
           export ALLOW_MISSING_DEPENDENCIES=true
           export FOX_BUILD_DEVICE=rosemary
@@ -120,12 +119,14 @@ jobs:
           export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1
           export LC_ALL="C"
 
+          set +e
+          set -o pipefail
           {
             source build/envsetup.sh
-            lunch twrp_rosemary-eng
-            mka adbd bootimage
+            lunch twrp_rosemary-eng || exit 1
+            mka adbd bootimage || exit 1
           } 2>&1 | tee "$HOME/build.log"
-
+          
       - name: Collect outputs
         if: always()
         run: |
