@@ -6,7 +6,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 300
+    timeout-minutes: 240
     steps:
       - name: Maximize free disk space and swap
         run: |
@@ -18,18 +18,11 @@ jobs:
           sudo rm -rf /usr/share/swift
           sudo rm -rf /usr/local/.ghcup
           sudo docker image prune --all --force || true
-
           sudo swapoff -a || true
-          MNT_AVAIL=$(df -BG /mnt 2>/dev/null | awk 'NR==2 {gsub("G","",$4); print $4}')
-          if [ -n "$MNT_AVAIL" ] && [ "$MNT_AVAIL" -ge 14 ]; then
-            SWAP_PATH="/mnt/swapfile"
-          else
-            SWAP_PATH="/swapfile"
-          fi
-          sudo fallocate -l 12G "$SWAP_PATH"
-          sudo chmod 600 "$SWAP_PATH"
-          sudo mkswap "$SWAP_PATH"
-          sudo swapon "$SWAP_PATH"
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
           df -h
           free -h
 
@@ -41,21 +34,18 @@ jobs:
             gcc-multilib g++-multilib libc6-dev-i386 libncurses5 lib32ncurses5-dev \
             x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils \
             xsltproc unzip fontconfig python3 python3-pip cpio bc rsync lz4 zstd xz-utils \
-            git-lfs libssl-dev libelf-dev
+            git-lfs libssl-dev libelf-dev aria2
           git config --global user.name "Hexa03"
           git config --global user.email "hexa03@users.noreply.github.com"
           git config --global color.ui false
           sudo curl -sL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
           sudo chmod a+x /usr/local/bin/repo
 
-      - name: Sync OrangeFox fox_16.0 manifest
+      - name: Sync OrangeFox fox_12.1 (R12.0)
         run: |
-          mkdir -p "$HOME/ofox"
-          cd "$HOME/ofox"
-          repo init -u https://gitlab.com/OrangeFox/Manifest.git -b fox_16.0 --depth=1 --no-clone-bundle
-          repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags --optimized-fetch
-          # Free 15-20 GB before compilation
-          rm -rf .repo
+          git clone https://gitlab.com/OrangeFox/sync.git "$HOME/ofox_sync"
+          cd "$HOME/ofox_sync"
+          ./orangefox_sync.sh --branch 12.1 --path "$HOME/ofox"
           df -h
 
       - name: Clone base device tree and extract kernel/dtb from v0-stock
@@ -96,17 +86,12 @@ jobs:
           print(f"Extracted kernel ({len(kernel)} bytes) and dtb.img ({len(dtb)} bytes)")
           EOF
 
-      - name: Patch device tree for stock boot v2 + fox_16.0
+      - name: Patch BoardConfig for stock boot.img v2
         run: |
           cd "$HOME/ofox/device/redmi/rosemary"
-
-          sed -i 's/call inherit-product,.*gsi_keys\.mk/call inherit-product-if-exists, build\/make\/target\/product\/gsi_keys.mk/g' twrp_rosemary.mk
-          sed -i 's/call inherit-product, build\/make\/target\/product\/base\.mk/call inherit-product-if-exists, build\/make\/target\/product\/base.mk/g' twrp_rosemary.mk
-          sed -i '/BOARD_BUILD_SYSTEM_ROOT_IMAGE/d' BoardConfig.mk
-
           cat << 'EOF' >> BoardConfig.mk
 
-          # --- Overrides from stock boot.img analysis (rosemary / AxionOS 2.9) ---
+          # --- Overrides from stock boot.img analysis (rosemary) ---
           BOARD_BOOTIMG_HEADER_VERSION := 2
           BOARD_KERNEL_BASE := 0x40078000
           BOARD_KERNEL_PAGESIZE := 2048
@@ -120,7 +105,6 @@ jobs:
           BOARD_INCLUDE_DTB_IN_BOOTIMG := true
           BOARD_BOOTIMAGE_PARTITION_SIZE := 67108864
           BOARD_MKBOOTIMG_ARGS := --header_version 2 --pagesize 2048 --kernel_offset 0x00008000 --ramdisk_offset 0x07c08000 --tags_offset 0x0bc08000 --dtb_offset 0x0bc08000
-          TW_EXCLUDE_APEX := true
           EOF
 
       - name: Build OrangeFox bootimage
@@ -133,15 +117,13 @@ jobs:
           export FOX_BUILD_TYPE=Unofficial
           export OF_AB_DEVICE=1
           export FOX_VIRTUAL_AB_DEVICE=1
-          export OF_USE_SPECIFIC_MAGISK_ZIP=""
           export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1
           export LC_ALL="C"
-          export _JAVA_OPTIONS="-Xmx4g"
 
           {
             source build/envsetup.sh
-            lunch twrp_rosemary-ap2a-eng
-            m -j2 adbd bootimage
+            lunch twrp_rosemary-eng
+            mka adbd bootimage
           } 2>&1 | tee "$HOME/build.log"
 
       - name: Collect outputs
