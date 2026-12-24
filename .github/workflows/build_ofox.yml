@@ -6,22 +6,32 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 240
+    timeout-minutes: 300
     steps:
-      - name: Maximize free disk space
+      - name: Maximize free disk space and swap
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
           sudo rm -rf /opt/hostedtoolcache/CodeQL
           sudo rm -rf /usr/local/share/boost
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /usr/local/.ghcup
           sudo docker image prune --all --force || true
+
           sudo swapoff -a || true
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          MNT_AVAIL=$(df -BG /mnt 2>/dev/null | awk 'NR==2 {gsub("G","",$4); print $4}')
+          if [ -n "$MNT_AVAIL" ] && [ "$MNT_AVAIL" -ge 14 ]; then
+            SWAP_PATH="/mnt/swapfile"
+          else
+            SWAP_PATH="/swapfile"
+          fi
+          sudo fallocate -l 12G "$SWAP_PATH"
+          sudo chmod 600 "$SWAP_PATH"
+          sudo mkswap "$SWAP_PATH"
+          sudo swapon "$SWAP_PATH"
           df -h
+          free -h
 
       - name: Install build dependencies
         run: |
@@ -44,6 +54,8 @@ jobs:
           cd "$HOME/ofox"
           repo init -u https://gitlab.com/OrangeFox/Manifest.git -b fox_16.0 --depth=1 --no-clone-bundle
           repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags --optimized-fetch
+          # Free 15-20 GB before compilation
+          rm -rf .repo
           df -h
 
       - name: Clone base device tree and extract kernel/dtb from v0-stock
@@ -88,7 +100,6 @@ jobs:
         run: |
           cd "$HOME/ofox/device/redmi/rosemary"
 
-          # Fix removed/deprecated AOSP 12 lines
           sed -i 's/call inherit-product,.*gsi_keys\.mk/call inherit-product-if-exists, build\/make\/target\/product\/gsi_keys.mk/g' twrp_rosemary.mk
           sed -i 's/call inherit-product, build\/make\/target\/product\/base\.mk/call inherit-product-if-exists, build\/make\/target\/product\/base.mk/g' twrp_rosemary.mk
           sed -i '/BOARD_BUILD_SYSTEM_ROOT_IMAGE/d' BoardConfig.mk
@@ -125,19 +136,18 @@ jobs:
           export OF_USE_SPECIFIC_MAGISK_ZIP=""
           export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1
           export LC_ALL="C"
+          export _JAVA_OPTIONS="-Xmx4g"
 
           {
-            echo "=== BoardConfig.mk ==="
-            cat device/redmi/rosemary/BoardConfig.mk
-            echo "=== Start build ==="
             source build/envsetup.sh
             lunch twrp_rosemary-ap2a-eng
-            mka adbd bootimage
+            m -j2 adbd bootimage
           } 2>&1 | tee "$HOME/build.log"
 
       - name: Collect outputs
         if: always()
         run: |
+          df -h
           mkdir -p "$GITHUB_WORKSPACE/out_artifacts"
           cp -f "$HOME/build.log" "$GITHUB_WORKSPACE/out_artifacts/" || true
           OUT_DIR="$HOME/ofox/out/target/product/rosemary"
